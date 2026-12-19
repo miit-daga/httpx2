@@ -185,32 +185,72 @@ class DigestAuth(Auth):
         self._last_challenge: _DigestAuthChallenge | None = None
         self._nonce_count = 1
 
+    def sync_auth_flow(self, request: Request) -> Generator[Request, Response, None]:
+        if self._requires_request_body(request, self._last_challenge):
+            request.read()
+
+        flow = self.auth_flow(request)
+        request = next(flow)
+
+        while True:
+            response = yield request
+            if self._requires_request_body(request, self._get_challenge(request, response)):
+                request.read()
+
+            try:
+                request = flow.send(response)
+            except StopIteration:
+                break
+
+    async def async_auth_flow(self, request: Request) -> AsyncGenerator[Request, Response]:
+        if self._requires_request_body(request, self._last_challenge):
+            await request.aread()
+
+        flow = self.auth_flow(request)
+        request = next(flow)
+
+        while True:
+            response = yield request
+            if self._requires_request_body(request, self._get_challenge(request, response)):
+                await request.aread()
+
+            try:
+                request = flow.send(response)
+            except StopIteration:
+                break
+
     def auth_flow(self, request: Request) -> Generator[Request, Response, None]:
         if self._last_challenge:
             request.headers["Authorization"] = self._build_auth_header(request, self._last_challenge)
 
         response = yield request
 
-        if response.status_code != 401 or "www-authenticate" not in response.headers:
-            # If the response is not a 401 then we don't
-            # need to build an authenticated request.
-            return
-
-        for auth_header in response.headers.get_list("www-authenticate"):
-            if auth_header.lower().startswith("digest "):
-                break
-        else:
-            # If the response does not include a 'WWW-Authenticate: Digest ...'
+        challenge = self._get_challenge(request, response)
+        if challenge is None:
+            # If the response is not a 401 with a 'WWW-Authenticate: Digest ...'
             # header, then we don't need to build an authenticated request.
             return
 
-        self._last_challenge = self._parse_challenge(request, response, auth_header)
+        self._last_challenge = challenge
         self._nonce_count = 1
 
         request.headers["Authorization"] = self._build_auth_header(request, self._last_challenge)
         if response.cookies:
             Cookies(response.cookies).set_cookie_header(request=request)
         yield request
+
+    def _get_challenge(self, request: Request, response: Response) -> _DigestAuthChallenge | None:
+        if response.status_code != 401:
+            return None
+
+        for auth_header in response.headers.get_list("www-authenticate"):
+            if auth_header.lower().startswith("digest "):
+                return self._parse_challenge(request, response, auth_header)
+        return None
+
+    def _requires_request_body(self, request: Request, challenge: _DigestAuthChallenge | None) -> bool:
+        # With qop=auth-int the request body is part of the digest, so it has to be read first.
+        return challenge is not None and self._resolve_qop(challenge.qop, request=request) == b"auth-int"
 
     def _parse_challenge(self, request: Request, response: Response, auth_header: str) -> _DigestAuthChallenge:
         """

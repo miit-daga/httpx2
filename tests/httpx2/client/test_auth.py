@@ -483,11 +483,12 @@ async def test_digest_auth_qop_auth_int() -> None:
     assert digest_data["nc"] == "00000001"
 
 
+@pytest.mark.parametrize("qop", ["not-auth", "auth-internal"])
 @pytest.mark.anyio
-async def test_digest_auth_qop_must_be_auth_or_auth_int() -> None:
+async def test_digest_auth_qop_must_be_auth_or_auth_int(qop: str) -> None:
     url = "https://example.org/"
     auth = httpx2.DigestAuth(username="user", password="password123")
-    app = DigestApp(qop="not-auth")
+    app = DigestApp(qop=qop)
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(app)) as client:
         with pytest.raises(httpx2.ProtocolError):
@@ -647,10 +648,54 @@ def test_sync_auth_history() -> None:
 
 
 class ConsumeBodyTransport(httpx2.MockTransport):
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        assert isinstance(request.stream, httpx2.SyncByteStream)
+        list(request.stream)
+        return self.handler(request)  # type: ignore[return-value]
+
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         assert isinstance(request.stream, httpx2.AsyncByteStream)
         [_ async for _ in request.stream]
         return self.handler(request)  # type: ignore[return-value]
+
+
+def digest_fields(response: httpx2.Response) -> dict[str, str]:
+    authorization = cast("dict[str, Any]", response.json())["auth"]
+    _, _, fields = authorization.partition(" ")
+    return dict(field.strip().split("=", 1) for field in fields.split(","))
+
+
+@pytest.mark.anyio
+async def test_async_digest_auth_qop_auth_int_file_upload() -> None:
+    url = "https://example.org/"
+    auth = httpx2.DigestAuth(username="user", password="password123")
+    app = DigestApp(qop="auth-int")
+    files = {"file": ("a.txt", b"Hello, world!")}
+
+    async with httpx2.AsyncClient(transport=ConsumeBodyTransport(app)) as client:
+        response = await client.post(url, files=files, auth=auth)
+        assert response.status_code == 200
+        assert len(response.history) == 1
+        assert digest_fields(response)["qop"] == "auth-int"
+
+        # The next request reuses the challenge, so the body is read before it is sent.
+        response = await client.post(url, files=files, auth=auth)
+        assert response.status_code == 200
+        assert len(response.history) == 0
+        assert digest_fields(response)["nc"] == "00000002"
+
+
+def test_sync_digest_auth_qop_auth_int_file_upload() -> None:
+    url = "https://example.org/"
+    auth = httpx2.DigestAuth(username="user", password="password123")
+    app = DigestApp(qop="auth-int")
+
+    with httpx2.Client(transport=ConsumeBodyTransport(app)) as client:
+        response = client.post(url, files={"file": ("a.txt", b"Hello, world!")}, auth=auth)
+
+    assert response.status_code == 200
+    assert len(response.history) == 1
+    assert digest_fields(response)["qop"] == "auth-int"
 
 
 @pytest.mark.anyio

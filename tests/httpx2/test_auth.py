@@ -297,24 +297,68 @@ def test_digest_auth_qop_auth_int(
         flow.send(response)
 
 
-def test_digest_auth_qop_auth_int_unread_streaming_request_body() -> None:
+AUTH_INT_CHALLENGE = {
+    "WWW-Authenticate": (
+        'Digest realm="http-auth@example.org", qop="auth-int", nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v"'
+    )
+}
+
+
+def expected_auth_int_response(method: str, uri: str, body: bytes, cnonce: str) -> str:
+    def md5(data: str | bytes) -> str:
+        return hashlib.md5(data.encode() if isinstance(data, str) else data).hexdigest()
+
+    ha1 = md5("Mufasa:http-auth@example.org:Circle of Life")
+    ha2 = md5(f"{method}:{uri}:{md5(body)}")
+    return md5(f"{ha1}:7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v:00000001:{cnonce}:auth-int:{ha2}")
+
+
+@pytest.mark.parametrize("kind", ["stream", "multipart"])
+def test_digest_auth_qop_auth_int_reads_request_body(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    def content() -> Iterator[bytes]:
+        yield b"Hello, "
+        yield b"world!"
+
+    def mock_get_client_nonce(nonce_count: int, nonce: bytes) -> bytes:
+        return b"f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"
+
+    auth = httpx2.DigestAuth(username="Mufasa", password="Circle of Life")
+    monkeypatch.setattr(auth, "_get_client_nonce", mock_get_client_nonce)
+    if kind == "stream":
+        request = httpx2.Request("POST", "https://www.example.com/", content=content())
+    else:
+        request = httpx2.Request("POST", "https://www.example.com/", files={"file": ("a.txt", b"Hello, world!")})
+
+    flow = auth.sync_auth_flow(request)
+    request = next(flow)
+
+    response = httpx2.Response(status_code=401, headers=AUTH_INT_CHALLENGE, request=request)
+    request = flow.send(response)
+
+    body = b"".join(request.stream)  # type: ignore[arg-type]
+    if kind == "stream":
+        assert body == b"Hello, world!"
+    expected = expected_auth_int_response("POST", "/", body, "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ")
+    assert f'response="{expected}"' in request.headers["Authorization"]
+
+
+def test_digest_auth_qop_auth_int_unread_request_body_keeps_nonce_count() -> None:
     def content() -> Iterator[bytes]:
         yield b"Hello, world!"  # pragma: no cover
 
     auth = httpx2.DigestAuth(username="Mufasa", password="Circle of Life")
     request = httpx2.Request("POST", "https://www.example.com/", content=content())
 
-    flow = auth.sync_auth_flow(request)
+    # `auth_flow` on its own does not read the body.
+    flow = auth.auth_flow(request)
     request = next(flow)
-
-    headers = {
-        "WWW-Authenticate": (
-            'Digest realm="http-auth@example.org", qop="auth-int", nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v"'
-        )
-    }
-    response = httpx2.Response(status_code=401, headers=headers, request=request)
+    response = httpx2.Response(status_code=401, headers=AUTH_INT_CHALLENGE, request=request)
     with pytest.raises(httpx2.RequestNotRead):
         flow.send(response)
+
+    request = httpx2.Request("POST", "https://www.example.com/", content=b"Hello, world!")
+    request = next(auth.sync_auth_flow(request))
+    assert "nc=00000001" in request.headers["Authorization"]
 
 
 def test_digest_auth_qop_prefers_auth_over_auth_int() -> None:
